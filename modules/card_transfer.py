@@ -23,6 +23,8 @@ from permissions import is_super_admin
 from utils import render_template_html, render_template_text, user_template_context, person_display, get_button_style, RETRYABLE_NETWORK_EXCEPTIONS
 
 card_transfer_router = Router()
+from modules import receipt_channels
+card_transfer_router.include_router(receipt_channels.router)
 
 
 class CardTransferState(StatesGroup):
@@ -853,6 +855,7 @@ async def approve_receipt(callback: CallbackQuery, state: FSMContext):
             conn.rollback()
             await callback.answer('این فیش همزمان توسط ادمین دیگری بررسی شده است.', show_alert=True)
             return
+        receipt_channels.enqueue_on_approval(conn, receipt_id)
         conn.commit()
     receipt = db.fetchone('SELECT * FROM card_receipts WHERE id=?', (receipt_id,))
     sub_url: str | None = None
@@ -1129,9 +1132,9 @@ async def pending_receipts_message(message: Message):
         return
     rows=db.fetchall("SELECT * FROM card_receipts WHERE status='pending' ORDER BY id DESC LIMIT 20")
     if not rows:
-        await message.answer('🧾 فیش در انتظار بررسی وجود ندارد.')
+        await message.answer('🧾 فیش در انتظار بررسی وجود ندارد.', reply_markup=InlineKeyboardMarkup(inline_keyboard=[receipt_channels.channel_menu_button()]))
         return
-    kb=[]
+    kb=[receipt_channels.channel_menu_button()]
     for r in rows:
         kb.append([InlineKeyboardButton(text=f'🧾 #{r["id"]} | {person_display(r["user_id"])} | {_format_toman(int(r["amount_toman"]))}',callback_data=f'cardadmin:view:{r["id"]}')])
     await message.answer('🧾 فیش های در انتظار بررسی:', reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
@@ -1143,8 +1146,8 @@ async def pending_receipts(callback: CallbackQuery):
         await callback.answer('دسترسی ندارید.', show_alert=True); return
     rows=db.fetchall("SELECT * FROM card_receipts WHERE status='pending' ORDER BY id DESC LIMIT 20")
     if not rows:
-        await callback.message.edit_text('🧾 فیش در انتظار بررسی وجود ندارد.', reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='🔙 برگشت',callback_data='adv:cat:card')]])); await callback.answer(); return
-    kb=[]
+        await callback.message.edit_text('🧾 فیش در انتظار بررسی وجود ندارد.', reply_markup=InlineKeyboardMarkup(inline_keyboard=[receipt_channels.channel_menu_button(), [InlineKeyboardButton(text='🔙 برگشت',callback_data='adv:cat:card')]])); await callback.answer(); return
+    kb=[receipt_channels.channel_menu_button()]
     for r in rows:
         kb.append([InlineKeyboardButton(text=f'🧾 #{r["id"]} | {person_display(r["user_id"])} | {_format_toman(int(r["amount_toman"]))}',callback_data=f'cardadmin:view:{r["id"]}')])
     kb.append([InlineKeyboardButton(text='🔙 برگشت',callback_data='adv:cat:card')])

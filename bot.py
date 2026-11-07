@@ -44,7 +44,7 @@ from modules.test_service import test_service_router
 from modules.system import system_router
 from modules.card_transfer import card_transfer_router
 from modules.campaigns import campaigns_router
-from modules.security import ThrottleMiddleware, BlockedUserMiddleware
+from modules.security import ThrottleMiddleware, BlockedUserMiddleware, MaintenanceMiddleware
 from modules.tutorials import tutorials_router
 from modules.ad_tracking import ad_tracking_router
 from modules.edit_mode import edit_router
@@ -199,6 +199,8 @@ async def main() -> None:
     edit_runtime.set_dispatcher(dp)
 
     dp.errors.register(global_error_handler)
+    dp.message.outer_middleware(MaintenanceMiddleware())
+    dp.callback_query.outer_middleware(MaintenanceMiddleware())
     dp.message.middleware(ThrottleMiddleware())
     dp.callback_query.middleware(ThrottleMiddleware())
     dp.message.middleware(edit_runtime.EditModeRenderMiddleware())
@@ -295,9 +297,13 @@ async def main() -> None:
         logging.exception('Could not start payment webhook server')
         raise
 
+    from modules.receipt_channels import worker as receipt_channel_worker
+    receipt_channel_task = asyncio.create_task(receipt_channel_worker(bot))
     try:
         await dp.start_polling(bot)
     finally:
+        receipt_channel_task.cancel()
+        await asyncio.gather(receipt_channel_task, return_exceptions=True)
         # Cleanup shared keep-alive session to free sockets / reduce RAM on restart
         try:
             from api_client import close_shared_session

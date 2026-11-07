@@ -5,6 +5,29 @@ from aiogram import BaseMiddleware
 from aiogram.types import CallbackQuery, Message, TelegramObject
 import db
 
+
+class MaintenanceMiddleware(BaseMiddleware):
+    """Outer middleware: block messages/callbacks before routing and FSM filters."""
+    async def __call__(self, handler, event, data):
+        from permissions import is_staff
+        from config import settings
+        from utils import answer_template, user_template_context, render_template_text, render_custom_emoji_plain
+        user = getattr(event, 'from_user', None)
+        if not user or is_staff(user.id) or not db.get_setting('maintenance_mode', False):
+            return await handler(event, data)
+        template = str(db.get_setting('maintenance_text', 'ربات در حال بروزرسانی است.') or 'ربات در حال بروزرسانی است.')
+        context = user_template_context(user, support=str(db.get_setting('support_username', settings.support_username) or ''))
+        if isinstance(event, CallbackQuery):
+            if not event.message:
+                text = await render_custom_emoji_plain(event.bot, render_template_text(template, context))
+                await event.answer(text[:180], show_alert=True)
+                return
+            await event.answer()
+            await answer_template(event.message, template, context, content_key='maintenance_text')
+        elif isinstance(event, Message):
+            await answer_template(event, template, context, content_key='maintenance_text')
+        return None
+
 class ThrottleMiddleware(BaseMiddleware):
     def __init__(self) -> None:
         self._bucket: dict[str, float] = {}

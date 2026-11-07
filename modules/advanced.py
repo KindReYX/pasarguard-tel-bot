@@ -318,6 +318,7 @@ def category_keyboard(group: str) -> InlineKeyboardMarkup:
     if group == 'navasan':
         rows.append([InlineKeyboardButton(text='🔄 دریافت نرخ دلار از نوسان', callback_data='settings:navasan:fetch_now')])
     if group == 'card':
+        rows.append([InlineKeyboardButton(text='📣 کانال‌های فیش تأییدشده', callback_data='receipt_channels:home')])
         rows.append([InlineKeyboardButton(text='👥 انتخاب ادمین های بررسی فیش', callback_data='cardadmin:approvers')])
         rows.append([InlineKeyboardButton(text='🧾 فیش های در انتظار', callback_data='cardadmin:pending')])
     if group == 'referral':

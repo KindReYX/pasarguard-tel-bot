@@ -7,7 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 import db
 from modules import navasan
-from utils import answer_callback, edit_or_answer
+from utils import answer_callback, edit_or_answer, message_text_with_custom_emoji_tokens, answer_template, user_template_context
 from keyboards import EditableButtonFilter
 from keyboards import BTN_MAINTENANCE, BTN_SETTINGS, back_keyboard
 from permissions import deny_callback, deny_message, is_super_admin
@@ -22,6 +22,7 @@ class SettingsState(StatesGroup):
     navasan_item = State()
     crypto_margin = State()
     support_contact_value = State()
+    maintenance_text = State()
 
 
 def format_toman(amount: int | None) -> str:
@@ -124,30 +125,90 @@ async def settings_home(message: Message):
 
 
 @settings_router.message(EditableButtonFilter(BTN_MAINTENANCE))
-async def maintenance_quick_toggle(message: Message):
+async def maintenance_quick_toggle(message: Message, state: FSMContext):
     if not is_super_admin(message.from_user.id if message.from_user else None):
         await deny_message(message)
         return
-    current = bool(db.get_setting('maintenance_mode', False))
-    db.set_setting('maintenance_mode', not current)
-    db.add_log(message.from_user.id, 'maintenance_mode_changed', 'settings', 'maintenance_mode', {'value': not current})
-    await message.answer(
-        f"حالت تعمیر {'روشن' if not current else 'خاموش'} شد.",
-        reply_markup=back_keyboard(),
-    )
-    await message.answer('تنظیمات:', reply_markup=settings_menu())
+    await state.clear()
+    await message.answer(maintenance_menu_text(), reply_markup=maintenance_menu())
+
+
+def maintenance_menu_text() -> str:
+    return '🚧 مدیریت حالت تعمیر\n\nوضعیت فعلی: ' + ('روشن' if db.get_setting('maintenance_mode', False) else 'خاموش')
+
+
+def maintenance_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text='🟢 روشن کردن', callback_data='settings:maintenance:set:1'),
+         InlineKeyboardButton(text='⚪ خاموش کردن', callback_data='settings:maintenance:set:0')],
+        [InlineKeyboardButton(text='✏️ تغییر متن حالت تعمیر', callback_data='settings:maintenance:text')],
+        [InlineKeyboardButton(text='👁 پیش‌نمایش متن', callback_data='settings:maintenance:preview')],
+        [InlineKeyboardButton(text='🔙 تنظیمات', callback_data='settings:home')],
+    ])
 
 
 @settings_router.callback_query(F.data == 'settings:toggle_maintenance')
-async def toggle_maintenance(callback: CallbackQuery):
+async def toggle_maintenance(callback: CallbackQuery, state: FSMContext):
     if not is_super_admin(callback.from_user.id):
         await deny_callback(callback)
         return
-    current = bool(db.get_setting('maintenance_mode', False))
-    db.set_setting('maintenance_mode', not current)
-    db.add_log(callback.from_user.id, 'maintenance_mode_changed', 'settings', 'maintenance_mode', {'value': not current})
-    await edit_or_answer(callback, '⚙️ تنظیمات عمومی ربات', reply_markup=settings_menu())
-    await callback.answer(f"حالت تعمیر {'روشن' if not current else 'خاموش'} شد.")
+    await state.clear()
+    await edit_or_answer(callback, maintenance_menu_text(), reply_markup=maintenance_menu())
+    await callback.answer()
+
+
+@settings_router.callback_query(F.data.startswith('settings:maintenance:set:'))
+async def maintenance_set(callback: CallbackQuery, state: FSMContext):
+    if not is_super_admin(callback.from_user.id):
+        await deny_callback(callback)
+        return
+    value = callback.data.rsplit(':', 1)[1]
+    if value not in ('0', '1'):
+        await callback.answer('گزینه نامعتبر است.', show_alert=True)
+        return
+    db.set_setting('maintenance_mode', value == '1')
+    db.add_log(callback.from_user.id, 'maintenance_mode_changed', 'settings', 'maintenance_mode', {'value': value == '1'})
+    await toggle_maintenance(callback, state)
+
+
+@settings_router.callback_query(F.data == 'settings:maintenance:text')
+async def maintenance_edit(callback: CallbackQuery, state: FSMContext):
+    if not is_super_admin(callback.from_user.id):
+        await deny_callback(callback)
+        return
+    await state.set_state(SettingsState.maintenance_text)
+    current = str(db.get_setting('maintenance_text', 'ربات در حال بروزرسانی است.') or '')
+    await callback.message.answer('متن کنونی:\n' + current + '\n\nمتن جدید را ارسال کنید.\nمتغیرها: {name} {first_name} {username} {user_id} {support}\nایموجی پریمیوم نیز پشتیبانی می‌شود.\nبرای لغو /cancel بفرستید.')
+    await callback.answer()
+
+
+@settings_router.message(SettingsState.maintenance_text)
+async def maintenance_text_save(message: Message, state: FSMContext):
+    if not is_super_admin(message.from_user.id):
+        await deny_message(message)
+        return
+    if message.text == '/cancel':
+        await state.clear()
+        await message.answer('ویرایش لغو شد.', reply_markup=maintenance_menu())
+        return
+    text = message_text_with_custom_emoji_tokens(message)
+    if not text or not text.strip() or len(text) > 3000:
+        await message.answer('یک متن غیرخالی، حداکثر ۳۰۰۰ نویسه ارسال کنید.')
+        return
+    db.set_setting('maintenance_text', text)
+    await state.clear()
+    await message.answer('✅ متن حالت تعمیر ذخیره شد.', reply_markup=maintenance_menu())
+
+
+@settings_router.callback_query(F.data == 'settings:maintenance:preview')
+async def maintenance_preview(callback: CallbackQuery):
+    if not is_super_admin(callback.from_user.id):
+        await deny_callback(callback)
+        return
+    await callback.answer()
+    await answer_template(callback.message, db.get_setting('maintenance_text', 'ربات در حال بروزرسانی است.'),
+                          user_template_context(callback.from_user, support=str(db.get_setting('support_username', '') or '')),
+                          content_key='maintenance_text')
 
 
 

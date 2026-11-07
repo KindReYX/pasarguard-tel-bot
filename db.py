@@ -609,6 +609,14 @@ def _run_migrations() -> None:
         conn.execute('CREATE INDEX IF NOT EXISTS idx_test_product_reminders ON test_service_product_usage(generation, reminder_sent_at, created_at)')
 
         # --- Receipt tracking extensions ---
+        conn.execute('''CREATE TABLE IF NOT EXISTS receipt_channels (
+            chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, added_by INTEGER NOT NULL,
+            added_at TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS receipt_channel_deliveries (
+            receipt_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', message_id INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+            last_error TEXT, PRIMARY KEY(receipt_id, chat_id))''')
         conn.execute('''CREATE TABLE IF NOT EXISTS card_receipts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,

@@ -143,7 +143,7 @@ def _compose_subscription_caption(sub: str, body: str, template: str) -> str:
     return str(body or '') if body_has_sub else f'🔗 {copy_html(sub)}\n\n{body}'
 
 
-async def send_subscription_delivery(message: Message, service: dict, sub_url: str | None = None, title: str | None = None, invoice_text: str | None = None) -> None:
+async def send_subscription_delivery(message: Message, service: dict, sub_url: str | None = None, title: str | None = None, invoice_text: str | None = None, *, include_service_summary: bool = False) -> None:
     """Deliver subscription as exactly one QR photo with the subscription in caption.
 
     This path is shared by normal purchase, wallet/card payment, test service and link
@@ -175,13 +175,16 @@ async def send_subscription_delivery(message: Message, service: dict, sub_url: s
         'price': str(service.get('amount_toman') or service.get('amount') or ''),
         'title': str(title or '✅ سرویس آماده شد'),
     })
-    default_body = f'{title or "✅ سرویس آماده شد"}\n👤 نام سرویس: {{service_name}}'
+    default_body = '' if include_service_summary else f'{title or "✅ سرویس آماده شد"}\n👤 نام سرویس: {{service_name}}'
     template = str(db.get_setting('service_ready_text', default_body) or default_body)
     body = await render_template_html(message.bot, template, context)
     # If the admin's editable delivery template already renders the subscription
     # URL (for example via {sub_link}), do not prepend the built-in URL again.
     # This is especially visible for test services where a customized template
     # used to produce two identical subscription links in the same caption.
+    if include_service_summary:
+        summary = f'{html.escape(context["title"])}\n👤 نام سرویس: {copy_html(username)}'
+        body = f'{body.rstrip()}\n\n{summary}' if body.strip() else summary
     caption = _compose_subscription_caption(str(sub), body, template)
     if invoice_text:
         caption += f'\n\n{invoice_text}'
@@ -2533,8 +2536,10 @@ async def customer_test_get(callback: CallbackQuery):
         service_id = db.save_user_service(telegram_id=user_id, order_id=None, package_id=template_id, package_name=f"سرویس تست - {row['name']}", service_username=actual_username, user_data=user_data or created_user, subscription_url=sub_url, links=links)
         db.mark_test_used(user_id, service_id, product_id=row.get('id'))
         saved_service = db.get_user_service(service_id, user_id) or {'service_username': actual_username, 'subscription_url': sub_url}
-        await edit_or_answer(callback, f'سرویس تست ساخته شد ✅\n\nنام سرویس: {copy_code(actual_username)}', parse_mode='Markdown')
-        await send_subscription_delivery(callback.message, saved_service, sub_url=sub_url, title='🔗 لینک اشتراک سرویس تست')
+        await send_subscription_delivery(
+            callback.message, saved_service, sub_url=sub_url,
+            title='✅ سرویس تست ساخته شد', include_service_summary=True,
+        )
         await callback.answer('ساخته شد.')
     except Exception:
         await safe_callback_answer(callback, 'خطا در ساخت سرویس تست. جزئیات کامل در بخش خطاهای سیستم ثبت شد.', show_alert=True)

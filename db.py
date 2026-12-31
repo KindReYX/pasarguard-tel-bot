@@ -1159,7 +1159,7 @@ def product_for_template(template_id: str | int | None) -> dict[str, Any] | None
         parts = raw.split(':')
         if len(parts) >= 6:
             try:
-                return fetchone('SELECT id, name, is_active FROM products WHERE id=?', (int(parts[5]),))
+                return fetchone('SELECT id, name, is_active, public_price_amount FROM products WHERE id=?', (int(parts[5]),))
             except Exception:
                 return None
     return fetchone(
@@ -1179,6 +1179,8 @@ def product_context_for_template(template_id: str | int | None) -> dict[str, Any
         parts = raw.split(':')
         if len(parts) >= 6:
             custom_volume_gb, custom_months, custom_users = parts[2], parts[3], parts[4]
+            if custom_users == '0':
+                custom_users = 'نامحدود'
     return {
         'product_id': str(product.get('id') or '-'),
         'product_name': str(product.get('name') or 'نامشخص'),

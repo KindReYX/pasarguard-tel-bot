@@ -428,12 +428,26 @@ def is_duplicate_username_error(exc: Exception) -> bool:
 
 
 
+def parse_custom_package_id(package_id: str | int | None) -> tuple[str, int, int, int, int] | None:
+    raw = str(package_id or '')
+    if not raw.startswith('custom:'):
+        return None
+    parts = raw.split(':')
+    if len(parts) != 6 or not parts[1] or not all(p.isascii() and p.isdecimal() for p in parts[2:]):
+        raise ValueError('شناسه بسته دلخواه نامعتبر است.')
+    gb, months, users, product_id = map(int, parts[2:])
+    if gb < 1 or months < 1 or product_id < 1:
+        raise ValueError('شناسه بسته دلخواه نامعتبر است.')
+    return parts[1], gb, months, users, product_id
+
+
 def custom_template_override(template: dict, *, gb: int, months: int, users: int | None = None) -> dict:
     out = dict(template)
     out['data_limit'] = int(gb) * 1024 * 1024 * 1024
     out['expire_duration'] = int(months) * 30 * 86400
-    if users is not None and int(users) > 0:
-        out['hwid_limit'] = int(users)
+    if users is not None:
+        # PasarGuard distinguishes explicit zero (unlimited) from inheriting defaults.
+        out['hwid_limit'] = out['_custom_hwid_limit'] = int(users)
     return out
 
 async def create_user_with_unique_username(
@@ -492,7 +506,9 @@ def build_user_payload_from_template(template: dict, username: str, note: str | 
     except Exception:
         default_hwid_limit = 0
 
-    if template.get('hwid_limit') not in (None, '', 0, '0'):
+    if '_custom_hwid_limit' in template:
+        payload['hwid_limit'] = template['_custom_hwid_limit']
+    elif template.get('hwid_limit') not in (None, '', 0, '0'):
         payload['hwid_limit'] = int(template.get('hwid_limit'))
     elif default_hwid_limit > 0:
         payload['hwid_limit'] = default_hwid_limit
@@ -1156,6 +1172,8 @@ def build_renew_payload(current_user: dict, template: dict, renewal_mode: str = 
     now = int(now_ts if now_ts is not None else time.time())
 
     raw_template_limit = template.get('data_limit')
+    if '_custom_hwid_limit' in template:
+        payload['hwid_limit'] = template['_custom_hwid_limit']
     if raw_template_limit is not None:
         template_limit = int(raw_template_limit or 0)
         current_limit = int(current_user.get('data_limit') or 0)

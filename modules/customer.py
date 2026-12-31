@@ -809,21 +809,13 @@ def package_username_prompt_context(pack: dict, meta: dict) -> dict[str, Any]:
     price_raw = int(meta.get('price_amount') or 0)
     data_limit_raw = int(pack.get('data_limit') or 0)
     duration_seconds = int(pack.get('expire_duration') or 0)
-    package_name = pack_display_name(pack, meta)
     package_id = str(pack.get('id') or meta.get('template_id') or '')
+    package_name = str(pack.get('name') or '') if package_id.startswith('custom:') else pack_display_name(pack, meta)
     username_prefix = str(pack.get('username_prefix') or '')
     username_suffix = str(pack.get('username_suffix') or '')
     hwid_limit = pack.get('hwid_limit')
     ctx = db.product_context_for_template(package_id)
-    custom_gb = custom_months = custom_users = '-'
-    if package_id.startswith('custom:'):
-        parts = package_id.split(':')
-        if len(parts) >= 6:
-            custom_gb, custom_months, custom_users = parts[2], parts[3], parts[4]
     ctx.update({
-        'custom_volume_gb': custom_gb,
-        'custom_months': custom_months,
-        'custom_users': custom_users,
         'package_name': package_name,
         'package_id': package_id,
         'package_price': format_toman(price_raw),
@@ -834,7 +826,8 @@ def package_username_prompt_context(pack: dict, meta: dict) -> dict[str, Any]:
         'package_duration_seconds': duration_seconds,
         'username_prefix': username_prefix or 'ندارد',
         'username_suffix': username_suffix or 'ندارد',
-        'hwid_limit': hwid_limit if hwid_limit not in (None, '') else 'دیفالت سرور',
+        'hwid_limit': ('نامحدود' if pack.get('_custom_hwid_limit') == 0 else
+                       hwid_limit if hwid_limit not in (None, '') else 'دیفالت سرور'),
         'package_status': str(pack.get('status') or ''),
         # Short aliases are intentionally included for easier templates.
         'price': format_toman(price_raw),
@@ -1168,13 +1161,16 @@ async def refresh_service_from_panel(service: dict) -> tuple[dict, dict]:
 async def create_or_renew_service_for_order(order: dict) -> tuple[bool, str, dict | None]:
     stage = 'شروع عملیات ساخت/تمدید'
     try:
-        package_id_raw = str(order['package_id'])
-        custom_parts = package_id_raw.split(':') if package_id_raw.startswith('custom:') else []
         stage = 'دریافت قالب بسته از پنل'
-        if len(custom_parts) >= 6:
-            base_tid, gb, months, users, product_id = custom_parts[1], int(custom_parts[2]), int(custom_parts[3]), int(custom_parts[4]), int(custom_parts[5])
-            template = await api_client.get_user_template(base_tid)
-            template = api_client.custom_template_override(template, gb=gb, months=months, users=(users or None))
+        custom = api_client.parse_custom_package_id(order['package_id'])
+        is_renewal = order.get('order_type') == 'renew'
+        if custom:
+            base_tid, gb, months, users, product_id = custom
+            if is_renewal and not order.get('service_id'):
+                raise ValueError('سرویس مقصد برای تمدید بسته دلخواه مشخص نیست.')
+            # Renewal updates the existing account; no new panel template or groups are needed.
+            base = {} if is_renewal else await api_client.get_user_template(base_tid)
+            template = api_client.custom_template_override(base, gb=gb, months=months, users=users)
         else:
             template = await api_client.get_user_template(order['package_id'])
         user_id = int(order['user_id'])
@@ -1183,6 +1179,10 @@ async def create_or_renew_service_for_order(order: dict) -> tuple[bool, str, dic
             service = db.get_user_service(int(order['service_id']), user_id)
             if not service:
                 raise RuntimeError('سرویس برای تمدید پیدا نشد.')
+            if custom:
+                current_package = api_client.parse_custom_package_id(service.get('package_id'))
+                if current_package is None or current_package[4] != product_id:
+                    raise ValueError('محصول سرویس با سفارش تمدید بسته دلخواه سازگار نیست.')
             username = service.get('panel_username') or service.get('service_username')
             stage = 'دریافت اطلاعات فعلی سرویس از پنل'
             current_user = await api_client.get_user(username)
@@ -2143,6 +2143,11 @@ async def service_renew(callback: CallbackQuery, state: FSMContext):
     service = db.get_user_service(service_id, callback.from_user.id)
     if not service:
         await callback.answer('سرویس پیدا نشد.', show_alert=True)
+        return
+
+    if str(service.get('package_id') or '').startswith('custom:'):
+        from modules.custom_packages import start_custom_renewal
+        await start_custom_renewal(callback, state, service_id, service)
         return
 
     # Imported services need a verified product before any payment is offered.

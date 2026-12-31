@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import math
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -8,14 +9,28 @@ import api_client, db
 from permissions import can_manage_packs, deny_callback
 from utils import edit_or_answer
 from modules.packs import pack_title
-from modules.customer import CustomerBuyState, username_rules_text, get_pack_meta, visible_pack_rows_for_product, customer_packs_keyboard, edit_product_category_message
+from modules.customer import (
+    CustomerBuyState, username_rules_text, get_pack_meta, visible_pack_rows_for_product,
+    customer_packs_keyboard, edit_product_category_message, show_preinvoice,
+)
 
 custom_packages_router = Router()
+
+
+@custom_packages_router.callback_query.outer_middleware()
+async def protect_custom_admin_actions(handler, event, data):
+    if str(event.data or '').startswith('custom_admin:') and not can_manage_packs(event.from_user.id):
+        await deny_callback(event)
+        return None
+    return await handler(event, data)
+
 
 class CustomAdminState(StatesGroup):
     public_price=State(); volume=State(); months=State(); base_per_gb=State(); month_values=State(); users=State(); user_values=State()
 class CustomBuyState(StatesGroup):
-    volume=State()
+    volume = State()
+    month = State()
+    users = State()
 
 def row(pid:int): return db.fetchone('SELECT * FROM products WHERE id=?',(pid,)) or {}
 
@@ -142,14 +157,18 @@ def summary(pid:int):
       f"قیمت پایه هر گیگ بسته دلخواه: {int(p.get('custom_base_per_gb') or 0):,} تومان (0 = استفاده از قیمت عمومی)\n"
       f"مدل قیمت ماه: {month_mode_label(p.get('custom_month_pricing_mode') or 'per_gb')}\n"
       f"مقادیر ماه: {format_month_values(p)}\n"
-      f"تعداد کاربر: {'فعال' if int(p.get('custom_users_enabled') or 0) else 'غیرفعال'} ({', '.join(map(str,users))})\n"
+      f"تعداد کاربر: {'فعال (' + ', '.join(map(str, users)) + ')' if int(p.get('custom_users_enabled') or 0) else 'غیرفعال؛ بدون محدودیت دستگاه'}\n"
       f"مدل کاربر: {p.get('custom_user_pricing_mode') or 'fixed'}")
 
 def parse_map(text:str):
     out={}
     for part in text.replace('،',',').split(','):
         if not part.strip(): continue
-        k,v=part.split('=',1); out[str(int(k.strip()))]=float(v.strip())
+        k, v = part.split('=', 1)
+        amount = float(v.strip())
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError('مقدار قیمت یا ضریب نامعتبر است.')
+        out[str(int(k.strip()))] = amount
     return out
 
 def calc_price(p:dict, gb:int, months:int, users:int)->int:
@@ -191,7 +210,13 @@ async def base(c:CallbackQuery):
     rows.append([InlineKeyboardButton(text='🔙 بازگشت',callback_data=f'custom_admin:view:{pid}')]); await edit_or_answer(c,'قالب پایه را انتخاب کنید. گروه‌ها/پیشوند و تنظیمات فنی از این بسته گرفته می‌شود:',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await c.answer()
 @custom_packages_router.callback_query(F.data.startswith('custom_admin:basepick:'))
 async def basepick(c:CallbackQuery):
-    _,_,pid,tid=c.data.split(':',3); db.execute('UPDATE products SET custom_base_template_id=?,updated_at=? WHERE id=?',(tid,db.now_iso(),int(pid))); await edit_or_answer(c,summary(int(pid)),reply_markup=admin_kb(int(pid))); await c.answer('ذخیره شد')
+    _, _, pid, tid = c.data.split(':', 3)
+    if not db.fetchone('SELECT 1 FROM package_settings WHERE product_id=? AND template_id=?', (int(pid), tid)):
+        await c.answer('این قالب به محصول انتخابی تعلق ندارد.', show_alert=True)
+        return
+    db.execute('UPDATE products SET custom_base_template_id=?,updated_at=? WHERE id=?', (tid, db.now_iso(), int(pid)))
+    await edit_or_answer(c, summary(int(pid)), reply_markup=admin_kb(int(pid)))
+    await c.answer('ذخیره شد')
 
 def simple_start(state_name):
     async def fn(c:CallbackQuery,state:FSMContext):
@@ -305,53 +330,245 @@ async def usertoggle(c:CallbackQuery):
 async def usermode(c:CallbackQuery):
     pid=int(c.data.split(':')[-1]); p=row(pid); modes=['fixed','per_gb','multiplier']; cur=str(p.get('custom_user_pricing_mode') or 'fixed'); new=modes[(modes.index(cur)+1)%len(modes)] if cur in modes else modes[0]; db.execute('UPDATE products SET custom_user_pricing_mode=?,updated_at=? WHERE id=?',(new,db.now_iso(),pid)); await view(c)
 
-# customer flow
-@custom_packages_router.callback_query(F.data.startswith('cust_custom:'))
-async def cust_start(c:CallbackQuery,state:FSMContext):
-    pid=int(c.data.split(':')[-1]); p=row(pid)
-    if not p or not int(p.get('custom_enabled') or 0):
-        await c.answer('بسته دلخواه فعلا فعال نیست.', show_alert=True); return
-    base = resolve_custom_base_template_id(pid, p, persist=True)
-    if not base:
-        await c.answer('برای بسته دلخواه هنوز قالب پایه‌ای به این محصول وصل نشده است.', show_alert=True); return
-    await state.set_state(CustomBuyState.volume); await state.update_data(custom_product_id=pid); await edit_or_answer(c,f"حجم دلخواه را وارد کنید ({p.get('custom_min_gb',1)} تا {p.get('custom_max_gb',100)} گیگ):", reply_markup=customer_back_kb(pid)); await c.answer()
-@custom_packages_router.message(CustomBuyState.volume)
-async def cust_volume(m:Message,state:FSMContext):
-    d=await state.get_data(); p=row(int(d['custom_product_id']))
-    try: gb=int((m.text or '').strip())
-    except: await m.answer('حجم را فقط عدد بفرستید.', reply_markup=customer_back_kb(int(d['custom_product_id']))); return
-    if gb<int(p.get('custom_min_gb') or 1) or gb>int(p.get('custom_max_gb') or 100): await m.answer('حجم خارج از بازه مجاز است.', reply_markup=customer_back_kb(int(d['custom_product_id']))); return
-    await state.update_data(custom_gb=gb); months=loads(p.get('custom_months_json'),[1]); rows=[[InlineKeyboardButton(text=f'{x} ماه',callback_data=f'cust_custom_month:{x}')] for x in months]; rows.append([InlineKeyboardButton(text='⬅️ بازگشت', callback_data=f'cust_custom_back:{int(d["custom_product_id"])}')]); kb=InlineKeyboardMarkup(inline_keyboard=rows); await m.answer('مدت سرویس را انتخاب کنید:',reply_markup=kb)
-@custom_packages_router.callback_query(F.data.startswith('cust_custom_month:'))
-async def cust_month(c:CallbackQuery,state:FSMContext):
-    months=int(c.data.split(':')[-1]); d=await state.get_data(); p=row(int(d['custom_product_id'])); await state.update_data(custom_months=months)
-    if int(p.get('custom_users_enabled') or 0):
-        counts=loads(p.get('custom_user_counts_json'),[1]); rows=[[InlineKeyboardButton(text=f'{x} کاربر',callback_data=f'cust_custom_user:{x}')] for x in counts]; rows.append([InlineKeyboardButton(text='⬅️ بازگشت', callback_data=f'cust_custom_months_back:{int(d["custom_product_id"])}')]); kb=InlineKeyboardMarkup(inline_keyboard=rows); await edit_or_answer(c,'تعداد کاربر همزمان را انتخاب کنید:',reply_markup=kb); await c.answer(); return
-    await finish_custom(c,state,1)
-@custom_packages_router.callback_query(F.data.startswith('cust_custom_user:'))
-async def cust_user(c:CallbackQuery,state:FSMContext): await finish_custom(c,state,int(c.data.split(':')[-1]))
+# Customer flow shared by new subscriptions and renewals.
+def custom_available(product: dict) -> bool:
+    return bool(product.get('is_active') and product.get('custom_enabled'))
 
-@custom_packages_router.callback_query(F.data.startswith('cust_custom_back:'))
-async def cust_custom_back(c:CallbackQuery,state:FSMContext):
-    pid=int(c.data.split(':')[-1]); await state.clear()
-    try:
-        p=row(pid); packs=await api_client.get_user_templates(); items=visible_pack_rows_for_product(packs,pid)
-        await edit_product_category_message(c, p, customer_packs_keyboard(items, pid))
-    except Exception:
-        await edit_or_answer(c,'خرید بسته لغو شد. دوباره از منوی خرید انتخاب کنید.')
+
+def positive_options(product: dict, key: str) -> list[int]:
+    options = loads(product.get(key), [1])
+    if not isinstance(options, list):
+        return []
+    return sorted({int(x) for x in options if str(x).isascii() and str(x).isdecimal() and int(x) > 0})
+
+
+def volume_bounds(product: dict) -> tuple[int, int]:
+    return int(product.get('custom_min_gb') or 1), int(product.get('custom_max_gb') or 100)
+
+
+async def start_custom_flow(c: CallbackQuery, state: FSMContext, pid: int, *, service_id: int | None = None):
+    product = row(pid)
+    if not custom_available(product):
+        await c.answer('بسته دلخواه این محصول فعلاً فعال نیست.', show_alert=True)
+        return
+    if service_id is None and not resolve_custom_base_template_id(pid, product):
+        await c.answer('قالب پایه بسته دلخواه این محصول تنظیم نشده است.', show_alert=True)
+        return
+    low, high = volume_bounds(product)
+    await state.clear()
+    await state.update_data(custom_product_id=pid, custom_renew_service_id=service_id)
+    await state.set_state(CustomBuyState.volume)
+    title = '🔁 تمدید بسته دلخواه' if service_id is not None else '🎛 خرید بسته دلخواه'
+    await edit_or_answer(c, f'{title}\n\nچند گیگ می‌خواهید؟ ({low} تا {high} گیگ)',
+                         reply_markup=customer_back_kb(pid))
     await c.answer()
 
-@custom_packages_router.callback_query(F.data.startswith('cust_custom_months_back:'))
-async def cust_custom_months_back(c:CallbackQuery,state:FSMContext):
-    d=await state.get_data(); pid=int(d.get('custom_product_id') or c.data.split(':')[-1]); p=row(pid); months=loads(p.get('custom_months_json'),[1]); rows=[[InlineKeyboardButton(text=f'{x} ماه',callback_data=f'cust_custom_month:{x}')] for x in months]; rows.append([InlineKeyboardButton(text='⬅️ بازگشت',callback_data=f'cust_custom_back:{pid}')]); await edit_or_answer(c,'مدت سرویس را انتخاب کنید:',reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); await c.answer()
 
-async def finish_custom(c:CallbackQuery,state:FSMContext,users:int):
-    d=await state.get_data(); pid=int(d['custom_product_id']); gb=int(d['custom_gb']); months=int(d['custom_months']); p=row(pid); price=calc_price(p,gb,months,users)
-    if price<=0: await c.answer('قیمت این ترکیب تنظیم نشده است.',show_alert=True); return
-    base=resolve_custom_base_template_id(pid, p, persist=True)
-    if not base:
-        await c.answer('برای بسته دلخواه قالب پایه تنظیم نشده است.', show_alert=True); return
-    pack=await api_client.get_user_template(base); meta=get_pack_meta(base); custom_id=f'custom:{base}:{gb}:{months}:{users}:{pid}'; name=f'بسته دلخواه {gb}GB / {months} ماه' + (f' / {users} کاربر' if int(p.get('custom_users_enabled') or 0) else '')
-    await state.set_state(CustomerBuyState.waiting_username); await state.update_data(product_id=str(pid),product_name=str(p.get('name') or ''),package_id=custom_id,package_name=name,price_toman=price,discount_amount=0,coupon_id=None,coupon_code=None,renew_service_id=None,order_type='new',custom_volume_gb=gb,custom_months=months,custom_users=users)
-    fake=dict(pack); fake['id']=custom_id; fake['name']=name; fake['data_limit']=gb*1024**3; fake['expire_duration']=months*30*86400; fake['hwid_limit']=users
-    prompt,_,_=username_rules_text(fake,dict(meta,price_amount=price),c.from_user); await edit_or_answer(c,prompt,reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='❌ انصراف',callback_data='cust_cancel')]])); await c.answer()
+async def start_custom_renewal(c: CallbackQuery, state: FSMContext, service_id: int, service: dict):
+    try:
+        custom = api_client.parse_custom_package_id(service.get('package_id'))
+    except ValueError:
+        custom = None
+    if custom is None:
+        await c.answer('مشخصات بسته دلخواه این سرویس معتبر نیست. با پشتیبانی تماس بگیرید.', show_alert=True)
+        return
+    await start_custom_flow(c, state, custom[4], service_id=service_id)
+
+
+@custom_packages_router.callback_query(F.data.startswith('cust_custom:'))
+async def cust_start(c: CallbackQuery, state: FSMContext):
+    await start_custom_flow(c, state, int(c.data.split(':')[-1]))
+
+
+def months_keyboard(pid: int, months: list[int]) -> InlineKeyboardMarkup:
+    buttons = [[InlineKeyboardButton(text=f'{value} ماه', callback_data=f'cust_custom_month:{value}')] for value in months]
+    buttons.append([InlineKeyboardButton(text='⬅️ تغییر حجم', callback_data=f'cust_custom_volume_back:{pid}')])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@custom_packages_router.message(CustomBuyState.volume)
+async def cust_volume(m: Message, state: FSMContext):
+    data = await state.get_data()
+    pid = int(data.get('custom_product_id') or 0)
+    product = row(pid)
+    if not custom_available(product):
+        await state.clear()
+        await m.answer('بسته دلخواه این محصول فعلاً فعال نیست.')
+        return
+    try:
+        gb = int((m.text or '').strip())
+    except ValueError:
+        await m.answer('حجم را فقط به صورت عدد بفرستید.', reply_markup=customer_back_kb(pid))
+        return
+    low, high = volume_bounds(product)
+    if not low <= gb <= high:
+        await m.answer(f'حجم باید بین {low} و {high} گیگ باشد.', reply_markup=customer_back_kb(pid))
+        return
+    months = positive_options(product, 'custom_months_json')
+    if not months:
+        await m.answer('مدت بسته دلخواه این محصول تنظیم نشده است.', reply_markup=customer_back_kb(pid))
+        return
+    await state.update_data(custom_gb=gb, custom_months=None)
+    await state.set_state(CustomBuyState.month)
+    await m.answer('مدت سرویس را انتخاب کنید:', reply_markup=months_keyboard(pid, months))
+
+
+@custom_packages_router.callback_query(F.data.startswith('cust_custom_month:'))
+async def cust_month(c: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    pid = int(data.get('custom_product_id') or 0)
+    product = row(pid)
+    raw = c.data.rsplit(':', 1)[-1]
+    if (await state.get_state() != CustomBuyState.month.state or not custom_available(product)
+            or not raw.isdigit() or int(raw) not in positive_options(product, 'custom_months_json')):
+        await c.answer('این انتخاب معتبر نیست. دوباره حجم و مدت را انتخاب کنید.', show_alert=True)
+        return
+    await state.update_data(custom_months=int(raw))
+    if int(product.get('custom_users_enabled') or 0):
+        counts = positive_options(product, 'custom_user_counts_json')
+        if not counts:
+            await c.answer('تعداد دستگاه‌های مجاز تنظیم نشده است.', show_alert=True)
+            return
+        buttons = [[InlineKeyboardButton(text=f'{x} کاربر', callback_data=f'cust_custom_user:{x}')] for x in counts]
+        buttons.append([InlineKeyboardButton(text='⬅️ بازگشت', callback_data=f'cust_custom_months_back:{pid}')])
+        await state.set_state(CustomBuyState.users)
+        await edit_or_answer(c, 'تعداد کاربر همزمان را انتخاب کنید:',
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        await c.answer()
+    else:
+        await finish_custom(c, state, 0)
+
+
+@custom_packages_router.callback_query(F.data.startswith('cust_custom_user:'))
+async def cust_user(c: CallbackQuery, state: FSMContext):
+    raw = c.data.rsplit(':', 1)[-1]
+    if await state.get_state() != CustomBuyState.users.state or not raw.isdigit():
+        await c.answer('این انتخاب منقضی شده است.', show_alert=True)
+        return
+    await finish_custom(c, state, int(raw))
+
+
+@custom_packages_router.callback_query(F.data.startswith('cust_custom_back:'))
+async def cust_custom_back(c: CallbackQuery, state: FSMContext):
+    pid = int(c.data.split(':')[-1])
+    data = await state.get_data()
+    if pid != data.get('custom_product_id') or await state.get_state() not in (
+            CustomBuyState.volume.state, CustomBuyState.month.state, CustomBuyState.users.state):
+        await c.answer('این انتخاب منقضی شده است.', show_alert=True)
+        return
+    await state.clear()
+    if data.get('custom_renew_service_id') is not None:
+        from modules.customer import services_list_keyboard
+        await edit_or_answer(c, '👤 سرویس‌های من', reply_markup=services_list_keyboard(db.user_services(c.from_user.id)))
+    else:
+        try:
+            product = row(pid)
+            packs = await api_client.get_user_templates()
+            items = visible_pack_rows_for_product(packs, pid)
+            await edit_product_category_message(c, product, customer_packs_keyboard(items, pid))
+        except Exception:
+            await edit_or_answer(c, 'خرید بسته لغو شد. دوباره از منوی خرید انتخاب کنید.')
+    await c.answer()
+
+
+@custom_packages_router.callback_query(F.data.startswith('cust_custom_volume_back:'))
+async def cust_custom_volume_back(c: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    pid = int(c.data.split(':')[-1])
+    if await state.get_state() != CustomBuyState.month.state or pid != data.get('custom_product_id'):
+        await c.answer('این انتخاب منقضی شده است.', show_alert=True)
+        return
+    await start_custom_flow(c, state, pid, service_id=data.get('custom_renew_service_id'))
+
+
+@custom_packages_router.callback_query(F.data.startswith('cust_custom_months_back:'))
+async def cust_custom_months_back(c: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    pid = int(c.data.split(':')[-1])
+    if await state.get_state() != CustomBuyState.users.state or pid != data.get('custom_product_id'):
+        await c.answer('این انتخاب منقضی شده است.', show_alert=True)
+        return
+    await state.update_data(custom_months=None)
+    await state.set_state(CustomBuyState.month)
+    await edit_or_answer(c, 'مدت سرویس را انتخاب کنید:',
+                         reply_markup=months_keyboard(pid, positive_options(row(pid), 'custom_months_json')))
+    await c.answer()
+
+
+async def finish_custom(c: CallbackQuery, state: FSMContext, users: int):
+    data = await state.get_data()
+    pid = int(data.get('custom_product_id') or 0)
+    gb = int(data.get('custom_gb') or 0)
+    months = int(data.get('custom_months') or 0)
+    product = row(pid)
+    low, high = volume_bounds(product)
+    if not custom_available(product) or not low <= gb <= high or months not in positive_options(product, 'custom_months_json'):
+        await c.answer('تنظیمات بسته تغییر کرده است. دوباره حجم و مدت را انتخاب کنید.', show_alert=True)
+        return
+    users_enabled = bool(int(product.get('custom_users_enabled') or 0))
+    if users_enabled and users not in positive_options(product, 'custom_user_counts_json'):
+        await c.answer('این تعداد دستگاه در دسترس نیست. دوباره بسته را انتخاب کنید.', show_alert=True)
+        return
+    if not users_enabled:
+        users = 0
+    try:
+        price = calc_price(product, gb, months, users)
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        price = 0
+    if price <= 0:
+        await c.answer('قیمت این ترکیب تنظیم نشده است.', show_alert=True)
+        return
+
+    service_id = data.get('custom_renew_service_id')
+    if service_id is not None:
+        service = db.get_user_service(int(service_id), c.from_user.id)
+        try:
+            previous = api_client.parse_custom_package_id(service.get('package_id')) if service else None
+        except ValueError:
+            previous = None
+        if previous is None or previous[4] != pid:
+            await c.answer('سرویس دلخواه این محصول برای تمدید پیدا نشد.', show_alert=True)
+            return
+        # The stored base ID is metadata only for renewals. Keep the existing account and its groups.
+        base = previous[0]
+    else:
+        base = resolve_custom_base_template_id(pid, product)
+        if not base:
+            await c.answer('قالب پایه بسته دلخواه این محصول تنظیم نشده است.', show_alert=True)
+            return
+        try:
+            pack = await api_client.get_user_template(base)
+            if pack.get('is_disabled'):
+                raise ValueError('disabled template')
+        except Exception:
+            await c.answer('قالب پایه بسته دلخواه در دسترس نیست. با پشتیبانی تماس بگیرید.', show_alert=True)
+            return
+
+    custom_id = f'custom:{base}:{gb}:{months}:{users}:{pid}'
+    name = f'بسته دلخواه {gb}GB / {months} ماه'
+    if users_enabled:
+        name += f' / {users} کاربر'
+    await state.clear()
+    await state.update_data(
+        product_id=str(pid), product_name=str(product.get('name') or ''), package_id=custom_id,
+        package_name=name, price_toman=price, discount_amount=0, coupon_id=None, coupon_code=None,
+        renew_service_id=service_id, order_type='renew' if service_id is not None else 'new',
+        custom_volume_gb=gb, custom_months=months, custom_users=users,
+    )
+    if service_id is not None:
+        await state.update_data(service_username=service.get('service_username') or service.get('panel_username'))
+        await show_preinvoice(c, state)
+        return
+
+    await state.set_state(CustomerBuyState.waiting_username)
+    fake = api_client.custom_template_override(pack, gb=gb, months=months, users=users)
+    fake.update(id=custom_id, name=name)
+    from modules import edit_runtime
+    prompt, template, context = username_rules_text(fake, dict(get_pack_meta(base), price_amount=price), c.from_user)
+    with edit_runtime.text_hint(setting_key='package_username_prompt_text', template=template, variables=context,
+                                content_key='package_username_prompt_text',
+                                label='متن بعد از انتخاب بسته / دریافت نام سرویس', allow_stickers=True):
+        await edit_or_answer(c, prompt, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text='❌ انصراف', callback_data='cust_cancel')]
+        ]))
+    await c.answer()

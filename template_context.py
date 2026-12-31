@@ -130,7 +130,7 @@ def enrich_template_context(context: dict[str, Any] | None = None) -> dict[str, 
                 if len(parts) >= 5:
                     ctx['custom_volume_gb'] = parts[2]
                     ctx['custom_months'] = parts[3]
-                    ctx['custom_users'] = parts[4]
+                    ctx['custom_users'] = 'نامحدود' if parts[4] == '0' else parts[4]
                     if not ctx.get('volume_gb'):
                         ctx['volume_gb'] = parts[2]
 
